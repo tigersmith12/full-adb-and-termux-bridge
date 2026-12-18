@@ -221,6 +221,10 @@ def rotate_token_file() -> None:
 class Handler(BaseHTTPRequestHandler):
     server_version = "TermuxFullAdbBridge/1.0"
 
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Suppress routine per-request access lines; the launcher keeps live output concise.
+        return
+
     def _raw_body(self) -> bytes:
         if not hasattr(self, "_cached_body"):
             length = int(self.headers.get("Content-Length", "0"))

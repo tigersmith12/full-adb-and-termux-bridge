@@ -33,7 +33,7 @@ See [`skill.md`](skill.md) for agent operating instructions.
    ~/start_bridge.sh
    ```
 
-   The launcher prints the tunnel URL (not a credential) and follows bridge/tunnel logs. It does not print a bearer key. It explicitly forces legacy bearer authentication off and clears any inherited `ADB_BRIDGE_TOKEN`; pairing is the launcher-supported auth flow. On first run, the bridge creates a private local admin key at `~/.termux-agent-bridge/admin.key` for the approval CLI.
+   The launcher prints the tunnel URL (not a credential) and shows a compact, source-labeled live view: bridge startup/errors plus tunnel URL, connection, warning, and error events. It keeps complete raw logs in `~/.termux-agent-bridge/logs/`; run `~/start_bridge.sh --verbose` for unfiltered live output. Routine HTTP access lines are suppressed. It does not print a bearer key. It explicitly forces legacy bearer authentication off and clears any inherited `ADB_BRIDGE_TOKEN`; pairing is the launcher-supported auth flow. On first run, the bridge creates a private local admin key at `~/.termux-agent-bridge/admin.key` for the approval CLI.
 
 4. Pairing replaces the need to copy a bearer token. The agent creates an ephemeral 32-byte HMAC session key and sends it to the pairing endpoint over HTTPS. On Termux, review the client name and key fingerprint and approve only the request you expect:
 

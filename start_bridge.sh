@@ -28,11 +28,14 @@ if [[ "${1:-}" == "--new-session" ]]; then
   exit
 fi
 
-if [[ "${1:-}" == "--foreground" ]]; then shift; fi
-if (($#)); then
-  echo "Usage: ./start_bridge.sh [--new-session]" >&2
-  exit 2
-fi
+VERBOSE=0
+for arg in "$@"; do
+  case "$arg" in
+    --foreground) ;;
+    --verbose) VERBOSE=1 ;;
+    *) echo "Usage: ./start_bridge.sh [--new-session] [--verbose]" >&2; exit 2 ;;
+  esac
+done
 
 if [[ ! -f "$BRIDGE" ]]; then
   echo "Bridge script not found: $BRIDGE" >&2
@@ -89,4 +92,25 @@ fi
 printf '\n=== Bridge access ===\nHTTPS link: %s\n' "$TUNNEL_URL"
 printf 'Pair from your agent, then approve locally with: python %s approve\n' "$SCRIPT_DIR/bridge_pair.py"
 printf '\n=== Live logs (Ctrl+C stops both processes) ===\n'
-tail -n +1 -f "$LOG_DIR/bridge.log" "$LOG_DIR/cloudflared.log"
+if ((VERBOSE)); then
+  echo "Verbose mode: showing full logs."
+tail -n 50 -F "$LOG_DIR/bridge.log" "$LOG_DIR/cloudflared.log"
+else
+  echo "Compact view; full logs: $LOG_DIR/bridge.log and $LOG_DIR/cloudflared.log (use --verbose for everything)."
+  tail -n 50 -F "$LOG_DIR/bridge.log" "$LOG_DIR/cloudflared.log" |
+    awk '
+      /^==> .* <==$/ {
+        source = index($0, "bridge.log") ? "bridge" : "tunnel"
+        next
+      }
+      {
+        if (source == "bridge" && $0 ~ /listening|Access requires|WARNING|ERROR|Shutdown|Rotated/) {
+          print "[bridge] " $0
+          fflush()
+        } else if (source == "tunnel" && $0 ~ /https:\/\/[^ ]+trycloudflare\.com|ERR|WRN|Registered tunnel connection|Connection .*registered/) {
+          print "[tunnel] " $0
+          fflush()
+        }
+      }
+    '
+fi
