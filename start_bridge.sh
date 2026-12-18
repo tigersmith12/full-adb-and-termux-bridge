@@ -107,8 +107,23 @@ else
         if (source == "bridge" && $0 ~ /listening|Access requires|WARNING|ERROR|Shutdown|Rotated/) {
           print "[bridge] " $0
           fflush()
-        } else if (source == "tunnel" && $0 ~ /https:\/\/[^ ]+trycloudflare\.com|ERR|WRN|Registered tunnel connection|Connection .*registered/) {
-          print "[tunnel] " $0
+        } else if (source == "tunnel" && $0 ~ /ping_group_range/) {
+          if (!icmp_note) print "[tunnel] ICMP ping helper unavailable (non-fatal for the HTTP tunnel)."
+          icmp_note = 1
+          fflush()
+        } else if (source == "tunnel" && $0 ~ /Registered tunnel connection/) {
+          protocol = location = ""
+          if (match($0, /protocol=[^ ]+/)) protocol = substr($0, RSTART + 9, RLENGTH - 9)
+          if (match($0, /location=[^ ]+/)) location = substr($0, RSTART + 9, RLENGTH - 9)
+          print "[tunnel] Connected" (protocol ? " via " protocol : "") (location ? " (" location ")" : "") "."
+          fflush()
+        } else if (source == "tunnel" && $0 ~ /ERR/) {
+          sub(/^.* ERR /, "", $0)
+          print "[tunnel] ERROR: " $0
+          fflush()
+        } else if (source == "tunnel" && $0 ~ /WRN/) {
+          sub(/^.* WRN /, "", $0)
+          print "[tunnel] Warning: " $0
           fflush()
         }
       }
