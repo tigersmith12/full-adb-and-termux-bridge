@@ -44,6 +44,10 @@ command -v cloudflared >/dev/null || { echo "Install cloudflared and make sure i
 mkdir -p "$LOG_DIR"
 chmod 700 "$RUN_DIR" "$LOG_DIR"
 export ADB_BRIDGE_TOKEN_FILE="$TOKEN_FILE"
+# Pairing is the only supported launcher auth mode. Do not inherit an opt-in
+# legacy bearer setting from an old shell profile or launcher environment.
+export ADB_BRIDGE_ALLOW_LEGACY_TOKEN=0
+unset ADB_BRIDGE_TOKEN
 
 # OSC title updates the active Termux tab/session label.
 printf '\033]0;%s\007' "$SESSION_TITLE"

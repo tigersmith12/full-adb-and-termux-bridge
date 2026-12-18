@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -18,8 +19,11 @@ class PairingFlowTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.admin_file = Path(self.temp.name) / "admin.key"
         self.admin_file.write_text("test-admin-secret\n", encoding="ascii")
+        self.jobs_dir = Path(self.temp.name) / "jobs"
         self.patches = [
             patch.object(bridge, "ADMIN_FILE", self.admin_file),
+            patch.object(bridge, "JOB_DIR", self.jobs_dir),
+            patch.object(bridge, "JOBS", {}),
             patch.object(bridge, "TOKEN", ""),
             patch.object(bridge, "PAIRINGS", {}),
             patch.object(bridge, "NONCES", {}),
@@ -66,6 +70,22 @@ class PairingFlowTests(unittest.TestCase):
         self.admin("/pair/revoke", {"request_id": client.request_id})
         with self.assertRaises(RuntimeError):
             client.request("POST", "/termux/run", {"command": "printf should-not-run"})
+
+    def test_long_job_streams_output_and_completes(self) -> None:
+        client = bridge_client.BridgeClient.pair(self.base_url, "job-test", wait=False)
+        self.admin("/pair/approve", {"request_id": client.request_id})
+        started = client.request("POST", "/termux/start", {"command": "printf job-output-ok"})
+        deadline = time.monotonic() + 5
+        result = None
+        while time.monotonic() < deadline:
+            result = client.request("GET", f"/termux/job/{started['job_id']}")
+            if not result["running"]:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(result)
+        self.assertFalse(result["running"], "job did not finish before the test timeout")
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["output"], "job-output-ok")
 
     def test_replayed_signature_is_rejected(self) -> None:
         client = bridge_client.BridgeClient.pair(self.base_url, "replay-test", wait=False)

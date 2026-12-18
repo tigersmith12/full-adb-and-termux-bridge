@@ -33,7 +33,7 @@ See [`skill.md`](skill.md) for agent operating instructions.
    ~/start_bridge.sh
    ```
 
-   The launcher prints the tunnel URL (not a credential) and follows bridge/tunnel logs. It does not print a bearer key. On first run, the bridge creates a private local admin key at `~/.termux-agent-bridge/admin.key` for the approval CLI.
+   The launcher prints the tunnel URL (not a credential) and follows bridge/tunnel logs. It does not print a bearer key. It explicitly forces legacy bearer authentication off and clears any inherited `ADB_BRIDGE_TOKEN`; pairing is the launcher-supported auth flow. On first run, the bridge creates a private local admin key at `~/.termux-agent-bridge/admin.key` for the approval CLI.
 
 4. Pairing replaces the need to copy a bearer token. The agent creates an ephemeral 32-byte HMAC session key and sends it to the pairing endpoint over HTTPS. On Termux, review the client name and key fingerprint and approve only the request you expect:
 
@@ -58,7 +58,7 @@ print(bridge.request("GET", "/health"))
 print(bridge.request("POST", "/termux/run", {"command": "pwd && git status --short"}))
 ```
 
-For long builds, call `/termux/start` and poll `/termux/job/<job_id>` instead of holding an HTTP request open. Legacy bearer mode is disabled by default; to opt in for compatibility, set `ADB_BRIDGE_ALLOW_LEGACY_TOKEN=1` before starting the bridge.
+For long builds, call `/termux/start` and poll `/termux/job/<job_id>` instead of holding an HTTP request open. The bridge allows at most eight concurrent jobs. Each job retains only its latest 256 KiB of output; on the next job start or poll, completed logs older than 24 hours are removed and the retained-job set is capped at 32. Orphaned logs from earlier bridge runs are pruned at startup. The launcher always disables legacy bearer mode; do not enable it for routine use.
 
 ## Security model
 
@@ -66,7 +66,8 @@ For long builds, call `/termux/start` and poll `/termux/job/<job_id>` instead of
 
 - Keep the service bound to `127.0.0.1`; do not expose ports `5037` or `5555` directly.
 - Pair only when you are ready to grant access, and approve only a request you initiated. Pairing keys are short-lived and never printed; session keys live only in process memory.
-- A legacy bearer token is still accepted if configured. Treat it as a full-access secret; graceful SIGINT/SIGTERM rotates its token file.
+- Legacy bearer support remains in the bridge only for manual compatibility testing, but `start_bridge.sh` explicitly disables it and unsets inherited bearer-token environment values. The launcher flow uses local pairing only.
+- Long-job stdout/stderr is kept temporarily in the private `~/.termux-agent-bridge/jobs` directory (bounded to 256 KiB per job and pruned under the retention policy above). Avoid commands that print credentials or private data.
 - Stop both bridge and tunnel when not actively working. Stopping only the tunnel does not stop the bridge or invalidate active sessions; stop the bridge to revoke all in-memory pairings.
 - Do not run destructive commands, access personal data, or interact with sensitive apps unless the device owner explicitly asks.
 

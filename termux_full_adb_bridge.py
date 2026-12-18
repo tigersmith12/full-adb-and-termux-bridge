@@ -48,8 +48,123 @@ NONCES: dict[str, set[str]] = {}
 PAIR_REQUEST_TTL = 300
 SESSION_TTL = 4 * 60 * 60
 JOB_DIR = Path.home() / ".termux-agent-bridge" / "jobs"
+MAX_JOB_LOG_BYTES = 256 * 1024
+JOB_LOG_FLUSH_BYTES = 16 * 1024
+MAX_ACTIVE_JOBS = 8
+MAX_RETAINED_JOBS = 32
+JOB_RETENTION_SECONDS = 24 * 60 * 60
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+
+
+def _persist_job_tail(log_path: Path, tail: bytearray, truncated: bool) -> None:
+    marker = b"[older output omitted; showing the most recent output]\n" if truncated else b""
+    payload = marker + bytes(tail[-(MAX_JOB_LOG_BYTES - len(marker)):])
+    temporary = log_path.with_suffix(".tmp")
+    temporary.write_bytes(payload)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, log_path)
+
+
+def _stream_job_output(job_id: str, output_stream: Any, log_path: Path) -> None:
+    """Drain child output continuously while retaining only a bounded tail."""
+    tail = bytearray()
+    truncated = False
+    since_flush = 0
+    try:
+        while True:
+            chunk = output_stream.read(8192)
+            if not chunk:
+                break
+            tail.extend(chunk)
+            if len(tail) > MAX_JOB_LOG_BYTES:
+                del tail[:-MAX_JOB_LOG_BYTES]
+                truncated = True
+            since_flush += len(chunk)
+            if since_flush >= JOB_LOG_FLUSH_BYTES:
+                try:
+                    _persist_job_tail(log_path, tail, truncated)
+                except OSError:
+                    pass  # Keep draining the pipe even if the log volume is unavailable.
+                since_flush = 0
+    finally:
+        try:
+            output_stream.close()
+        except OSError:
+            pass
+        try:
+            _persist_job_tail(log_path, tail, truncated)
+        except OSError:
+            pass
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if job is not None:
+                job["completed_at"] = time.time()
+                output_done = job.get("output_done")
+            else:
+                output_done = None
+        if output_done is not None:
+            output_done.set()
+
+
+def cleanup_jobs(now: float | None = None) -> None:
+    """Expire completed jobs after a day and keep at most 32 completed jobs."""
+    now = time.time() if now is None else now
+    remove: list[str] = []
+    with JOBS_LOCK:
+        completed: list[tuple[float, str]] = []
+        for job_id, job in JOBS.items():
+            if job["process"].poll() is None:
+                continue
+            completed_at = job.get("completed_at")
+            if completed_at is not None:
+                if now - completed_at > JOB_RETENTION_SECONDS:
+                    remove.append(job_id)
+                else:
+                    completed.append((completed_at, job_id))
+        keep_count = max(0, MAX_RETAINED_JOBS - sum(
+            job["process"].poll() is None for job in JOBS.values()
+        ))
+        completed.sort()
+        if keep_count:
+            remove.extend(job_id for _, job_id in completed[:-keep_count])
+        else:
+            remove.extend(job_id for _, job_id in completed)
+        stale = {job_id: JOBS.pop(job_id) for job_id in set(remove) if job_id in JOBS}
+    for job in stale.values():
+        for key in ("log_path",):
+            try:
+                Path(job[key]).unlink(missing_ok=True)
+                Path(job[key]).with_suffix(".tmp").unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def cleanup_stale_job_files() -> None:
+    """Bound files left from previous bridge processes, which have no queryable IDs."""
+    try:
+        JOB_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(JOB_DIR, 0o700)
+        for temporary in JOB_DIR.glob("*.tmp"):
+            temporary.unlink(missing_ok=True)
+        files = sorted(JOB_DIR.glob("*.log"), key=lambda path: path.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    cutoff = time.time() - JOB_RETENTION_SECONDS
+    for index, path in enumerate(files):
+        try:
+            if index >= MAX_RETAINED_JOBS or path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+                continue
+            if path.stat().st_size > MAX_JOB_LOG_BYTES:
+                with path.open("rb") as source:
+                    source.seek(-MAX_JOB_LOG_BYTES, os.SEEK_END)
+                    tail = source.read(MAX_JOB_LOG_BYTES)
+                marker = b"[older output omitted; showing the most recent output]\n"
+                path.write_bytes(marker + tail[-(MAX_JOB_LOG_BYTES - len(marker)):])
+                os.chmod(path, 0o600)
+        except OSError:
+            continue
 
 
 def signed_authorization(request_id: str, key: bytes, method: str, path: str,
@@ -291,6 +406,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if path.startswith("/termux/job/"):
+                cleanup_jobs()
                 job_id = path.rsplit("/", 1)[-1]
                 with JOBS_LOCK:
                     job = JOBS.get(job_id)
@@ -299,6 +415,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 proc = job["process"]
                 rc = proc.poll()
+                if rc is not None:
+                    job["output_done"].wait(timeout=1)
                 try:
                     log = Path(job["log_path"]).read_text(errors="replace")
                 except OSError:
@@ -365,16 +483,28 @@ class Handler(BaseHTTPRequestHandler):
                 workdir = Path(str(cwd)).expanduser().resolve()
                 if not workdir.is_dir():
                     raise ValueError("cwd is not a directory")
-                JOB_DIR.mkdir(parents=True, exist_ok=True)
+                JOB_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(JOB_DIR, 0o700)
+                cleanup_jobs()
                 job_id = uuid.uuid4().hex[:16]
                 log_path = JOB_DIR / f"{job_id}.log"
-                log_file = open(log_path, "ab", buffering=0)
-                proc = subprocess.Popen(["bash", "-lc", command], cwd=str(workdir),
-                                        stdout=log_file, stderr=subprocess.STDOUT,
-                                        start_new_session=True)
-                log_file.close()
                 with JOBS_LOCK:
-                    JOBS[job_id] = {"process": proc, "log_path": str(log_path)}
+                    active_jobs = sum(job["process"].poll() is None for job in JOBS.values())
+                    if active_jobs >= MAX_ACTIVE_JOBS:
+                        self._json(429, {"error": f"too many active jobs (limit {MAX_ACTIVE_JOBS})"})
+                        return
+                    log_path.write_bytes(b"")
+                    os.chmod(log_path, 0o600)
+                    proc = subprocess.Popen(["bash", "-lc", command], cwd=str(workdir),
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            start_new_session=True, bufsize=0)
+                    JOBS[job_id] = {"process": proc, "log_path": str(log_path),
+                                    "created_at": time.time(), "output_done": threading.Event()}
+                reader = threading.Thread(
+                    target=_stream_job_output, args=(job_id, proc.stdout, log_path), daemon=True
+                )
+                reader.start()
+                cleanup_jobs()
                 self._json(202, {"job_id": job_id, "pid": proc.pid, "running": True})
                 return
 
@@ -405,6 +535,7 @@ def main() -> None:
         temporary.write_text(secrets.token_urlsafe(48) + "\n", encoding="ascii")
         os.chmod(temporary, 0o600)
         os.replace(temporary, ADMIN_FILE)
+    cleanup_stale_job_files()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"FULL-ACCESS bridge listening on http://{HOST}:{PORT}")
     print("POST /termux/run, POST /termux/start, GET /termux/job/<id>, POST /adb/run, GET /health, GET /screenshot")
