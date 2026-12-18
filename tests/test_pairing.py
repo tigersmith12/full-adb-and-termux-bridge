@@ -95,6 +95,9 @@ class PairingFlowTests(unittest.TestCase):
         self.assertFalse(result["running"], "job did not finish before the test timeout")
         self.assertEqual(result["returncode"], 0)
         self.assertEqual(result["output"], "job-output-ok")
+        audit = self.audit_file.read_text(encoding="utf-8")
+        self.assertIn('"endpoint":"termux/start"', audit)
+        self.assertIn('"status":"job_returncode=0"', audit)
 
     def test_replayed_signature_is_rejected(self) -> None:
         client = bridge_client.BridgeClient.pair(self.base_url, "replay-test", wait=False)

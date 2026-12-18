@@ -119,7 +119,8 @@ def _persist_job_tail(log_path: Path, tail: bytearray, truncated: bool) -> None:
     os.replace(temporary, log_path)
 
 
-def _stream_job_output(job_id: str, output_stream: Any, log_path: Path) -> None:
+def _stream_job_output(job_id: str, output_stream: Any, log_path: Path,
+                       process: Any | None = None, audit_session_id: str | None = None) -> None:
     """Drain child output continuously while retaining only a bounded tail."""
     tail = bytearray()
     truncated = False
@@ -149,6 +150,13 @@ def _stream_job_output(job_id: str, output_stream: Any, log_path: Path) -> None:
             _persist_job_tail(log_path, tail, truncated)
         except OSError:
             pass
+        returncode = process.wait() if process is not None else None
+        if process is not None and audit_session_id is not None:
+            try:
+                audit_event("result", "termux/start", audit_session_id,
+                            f"job_returncode={returncode}")
+            except OSError:
+                print("AUDIT ERROR: long-job result could not be persisted", flush=True)
         with JOBS_LOCK:
             job = JOBS.get(job_id)
             if job is not None:
@@ -582,9 +590,11 @@ class Handler(BaseHTTPRequestHandler):
                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                             start_new_session=True, bufsize=0)
                     JOBS[job_id] = {"process": proc, "log_path": str(log_path),
-                                    "created_at": time.time(), "output_done": threading.Event()}
+                                    "created_at": time.time(), "output_done": threading.Event(),
+                                    "audit_session_id": self._audit_session_id}
                 reader = threading.Thread(
-                    target=_stream_job_output, args=(job_id, proc.stdout, log_path), daemon=True
+                    target=_stream_job_output,
+                    args=(job_id, proc.stdout, log_path, proc, self._audit_session_id), daemon=True
                 )
                 reader.start()
                 cleanup_jobs()
