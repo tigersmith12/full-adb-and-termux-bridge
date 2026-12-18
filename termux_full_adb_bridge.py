@@ -13,6 +13,7 @@ bridge_pair.py; the optional legacy bearer mode is disabled unless explicitly en
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import hmac
 import json
@@ -55,6 +56,58 @@ MAX_RETAINED_JOBS = 32
 JOB_RETENTION_SECONDS = 24 * 60 * 60
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+AUDIT_FILE = Path.home() / ".termux-agent-bridge" / "audit.log"
+MAX_AUDIT_BYTES = 1_000_000
+AUDIT_BACKUPS = 5
+AUDIT_LOCK = threading.Lock()
+
+
+def audit_event(event: str, endpoint: str, session_id: str, status: str) -> None:
+    """Append metadata-only audit records; never include command or result data."""
+    timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    line = json.dumps({"time": timestamp, "event": event, "endpoint": endpoint,
+                       "session": session_id, "status": status}, separators=(",", ":")) + "\n"
+    encoded_size = len(line.encode("utf-8"))
+    with AUDIT_LOCK:
+        AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(AUDIT_FILE.parent, 0o700)
+        try:
+            current_size = AUDIT_FILE.stat().st_size
+        except FileNotFoundError:
+            current_size = 0
+        if current_size + encoded_size > MAX_AUDIT_BYTES:
+            oldest = AUDIT_FILE.with_name(f"{AUDIT_FILE.name}.{AUDIT_BACKUPS}")
+            oldest.unlink(missing_ok=True)
+            for index in range(AUDIT_BACKUPS - 1, 0, -1):
+                source = AUDIT_FILE.with_name(f"{AUDIT_FILE.name}.{index}")
+                if source.exists():
+                    destination = AUDIT_FILE.with_name(f"{AUDIT_FILE.name}.{index + 1}")
+                    os.replace(source, destination)
+                    os.chmod(destination, 0o600)
+            if AUDIT_FILE.exists():
+                destination = AUDIT_FILE.with_name(f"{AUDIT_FILE.name}.1")
+                os.replace(AUDIT_FILE, destination)
+                os.chmod(destination, 0o600)
+        descriptor = os.open(AUDIT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        stream = os.fdopen(descriptor, "a", encoding="utf-8")
+        try:
+            os.fchmod(stream.fileno(), 0o600)
+            with stream:
+                stream.write(line)
+        except Exception:
+            stream.close()
+            raise
+
+
+def ensure_audit_log() -> None:
+    """Create the private audit file before the launcher begins following it."""
+    AUDIT_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(AUDIT_FILE.parent, 0o700)
+    descriptor = os.open(AUDIT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+    finally:
+        os.close(descriptor)
 
 
 def _persist_job_tail(log_path: Path, tail: bytearray, truncated: bool) -> None:
@@ -236,6 +289,7 @@ class Handler(BaseHTTPRequestHandler):
     def _auth(self) -> bool:
         header = self.headers.get("Authorization", "")
         if LEGACY_TOKEN_ENABLED and TOKEN and hmac.compare_digest(header, f"Bearer {TOKEN}"):
+            self._audit_session_id = "legacy"
             return True
         try:
             scheme, request_id, timestamp, nonce, signature = header.split(" ", 4)
@@ -260,6 +314,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(used) >= 4096:
                     raise ValueError
                 used.add(nonce)
+            self._audit_session_id = request_id
             return True
         except (ValueError, KeyError, TypeError):
             self._json(401, {"error": "unauthorized"})
@@ -352,6 +407,15 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError, TypeError):
             self._json(401, {"error": "unauthorized"})
             return False
+
+    def _audit_result(self, status: str) -> None:
+        endpoint = getattr(self, "_audit_endpoint", None)
+        if endpoint is None:
+            return
+        try:
+            audit_event("result", endpoint, self._audit_session_id, status)
+        except OSError:
+            print("AUDIT ERROR: result record could not be persisted", flush=True)
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
@@ -463,7 +527,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"request_id": request_id, **result})
                 return
             if not self._auth():
+                if path in {"/termux/run", "/termux/start", "/adb/run"}:
+                    try:
+                        audit_event("request", path.lstrip("/"), "unauthenticated", "http=401")
+                    except OSError:
+                        pass
                 return
+            if path in {"/termux/run", "/termux/start", "/adb/run"}:
+                self._audit_endpoint = path.lstrip("/")
+                try:
+                    audit_event("request", self._audit_endpoint,
+                                self._audit_session_id, "received")
+                except OSError:
+                    self._json(503, {"error": "audit log unavailable; execution was blocked"})
+                    return
             data = self._body()
             if path == "/termux/run":
                 command = data.get("command")
@@ -475,6 +552,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("cwd is not a directory")
                 r = subprocess.run(["bash", "-lc", command], cwd=str(workdir),
                                    capture_output=True, text=True, timeout=MAX_SYNC_SECONDS)
+                self._audit_result(f"http=200,returncode={r.returncode}")
                 self._json(200, {"returncode": r.returncode,
                                  "stdout": clipped(r.stdout), "stderr": clipped(r.stderr)})
                 return
@@ -495,6 +573,7 @@ class Handler(BaseHTTPRequestHandler):
                 with JOBS_LOCK:
                     active_jobs = sum(job["process"].poll() is None for job in JOBS.values())
                     if active_jobs >= MAX_ACTIVE_JOBS:
+                        self._audit_result("http=429,job_limit")
                         self._json(429, {"error": f"too many active jobs (limit {MAX_ACTIVE_JOBS})"})
                         return
                     log_path.write_bytes(b"")
@@ -509,6 +588,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 reader.start()
                 cleanup_jobs()
+                self._audit_result("http=202,accepted")
                 self._json(202, {"job_id": job_id, "pid": proc.pid, "running": True})
                 return
 
@@ -519,16 +599,20 @@ class Handler(BaseHTTPRequestHandler):
                 serial = select_device(data.get("serial"))
                 r = subprocess.run(["adb", "-s", serial, *args], capture_output=True,
                                    text=True, timeout=MAX_ADB_SECONDS)
+                self._audit_result(f"http=200,returncode={r.returncode}")
                 self._json(200, {"serial": serial, "returncode": r.returncode,
                                  "stdout": clipped(r.stdout), "stderr": clipped(r.stderr)})
                 return
 
             self._json(404, {"error": "not found"})
         except subprocess.TimeoutExpired as exc:
+            self._audit_result("http=504,timeout")
             self._json(504, {"error": f"command exceeded timeout ({exc.timeout}s)"})
         except (ValueError, json.JSONDecodeError) as exc:
+            self._audit_result("http=400,rejected")
             self._json(400, {"error": str(exc)[:500]})
         except Exception as exc:
+            self._audit_result("http=502,error")
             self._json(502, {"error": str(exc)[:500]})
 
 
@@ -540,6 +624,7 @@ def main() -> None:
         os.chmod(temporary, 0o600)
         os.replace(temporary, ADMIN_FILE)
     cleanup_stale_job_files()
+    ensure_audit_log()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"FULL-ACCESS bridge listening on http://{HOST}:{PORT}")
     print("POST /termux/run, POST /termux/start, GET /termux/job/<id>, POST /adb/run, GET /health, GET /screenshot")

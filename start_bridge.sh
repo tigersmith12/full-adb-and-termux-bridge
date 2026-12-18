@@ -91,20 +91,34 @@ fi
 
 printf '\n=== Bridge access ===\nHTTPS link: %s\n' "$TUNNEL_URL"
 printf 'Pair from your agent, then approve locally with: python %s approve\n' "$SCRIPT_DIR/bridge_pair.py"
+# Summarize a connection if it registered already; otherwise the live view catches it.
+CONNECTION_LINE="$(grep 'Registered tunnel connection' "$LOG_DIR/cloudflared.log" | tail -n 1 || true)"
+
 printf '\n=== Live logs (Ctrl+C stops both processes) ===\n'
 if ((VERBOSE)); then
-  echo "Verbose mode: showing full logs."
-tail -n 50 -F "$LOG_DIR/bridge.log" "$LOG_DIR/cloudflared.log"
+  echo "Verbose mode: showing recent raw logs and new lines."
+  tail -n 50 -F "$LOG_DIR/bridge.log" "$LOG_DIR/cloudflared.log" "$RUN_DIR/audit.log"
 else
-  echo "Compact view; full logs: $LOG_DIR/bridge.log and $LOG_DIR/cloudflared.log (use --verbose for everything)."
-  tail -n 50 -F "$LOG_DIR/bridge.log" "$LOG_DIR/cloudflared.log" |
+  echo "Compact view; audit metadata: $RUN_DIR/audit.log; raw tunnel diagnostics: $LOG_DIR/cloudflared.log (use --verbose for recent raw logs)."
+  echo "[bridge] Starting local service at http://127.0.0.1:$PORT"
+  if [[ -n "$CONNECTION_LINE" ]]; then
+    PROTOCOL="$(sed -n 's/.*protocol=\([^ ]*\).*/\1/p' <<<"$CONNECTION_LINE")"
+    LOCATION="$(sed -n 's/.*location=\([^ ]*\).*/\1/p' <<<"$CONNECTION_LINE")"
+    echo "[tunnel] Connected${PROTOCOL:+ via $PROTOCOL}${LOCATION:+ ($LOCATION)}."
+  else
+    echo "[tunnel] URL published; waiting for connection status."
+  fi
+  tail -n 0 -F "$LOG_DIR/bridge.log" "$LOG_DIR/cloudflared.log" "$RUN_DIR/audit.log" |
     awk '
       /^==> .* <==$/ {
-        source = index($0, "bridge.log") ? "bridge" : "tunnel"
+        source = index($0, "bridge.log") ? "bridge" : (index($0, "audit.log") ? "audit" : "tunnel")
         next
       }
       {
-        if (source == "bridge" && $0 ~ /listening|Access requires|WARNING|ERROR|Shutdown|Rotated/) {
+        if (source == "audit") {
+          print "[audit] " $0
+          fflush()
+        } else if (source == "bridge" && $0 ~ /listening|Access requires|WARNING|ERROR|Shutdown|Rotated/) {
           print "[bridge] " $0
           fflush()
         } else if (source == "tunnel" && $0 ~ /ping_group_range/) {

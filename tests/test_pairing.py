@@ -19,9 +19,11 @@ class PairingFlowTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.admin_file = Path(self.temp.name) / "admin.key"
         self.admin_file.write_text("test-admin-secret\n", encoding="ascii")
+        self.audit_file = Path(self.temp.name) / "audit.log"
         self.jobs_dir = Path(self.temp.name) / "jobs"
         self.patches = [
             patch.object(bridge, "ADMIN_FILE", self.admin_file),
+            patch.object(bridge, "AUDIT_FILE", self.audit_file),
             patch.object(bridge, "JOB_DIR", self.jobs_dir),
             patch.object(bridge, "JOBS", {}),
             patch.object(bridge, "TOKEN", ""),
@@ -67,7 +69,14 @@ class PairingFlowTests(unittest.TestCase):
         result = client.request("POST", "/termux/run", {"command": "printf unit-ok"})
         self.assertEqual(result["stdout"], "unit-ok")
         self.assertEqual(result["returncode"], 0)
-        self.admin("/pair/revoke", {"request_id": client.request_id})
+        audit = self.audit_file.read_text(encoding="utf-8")
+        self.assertIn('"endpoint":"termux/run"', audit)
+        self.assertIn(f'"session":"{client.request_id}"', audit)
+        self.assertIn('"status":"http=200,returncode=0"', audit)
+        self.assertNotIn("printf unit-ok", audit)
+        self.assertNotIn("unit-ok", audit)
+        self.assertEqual(self.audit_file.stat().st_mode & 0o777, 0o600)
+        self.admin("/pair/revoke",  {"request_id": client.request_id})
         with self.assertRaises(RuntimeError):
             client.request("POST", "/termux/run", {"command": "printf should-not-run"})
 
