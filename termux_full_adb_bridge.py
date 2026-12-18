@@ -596,9 +596,9 @@ class Handler(BaseHTTPRequestHandler):
                     target=_stream_job_output,
                     args=(job_id, proc.stdout, log_path, proc, self._audit_session_id), daemon=True
                 )
+                self._audit_result("http=202,accepted")
                 reader.start()
                 cleanup_jobs()
-                self._audit_result("http=202,accepted")
                 self._json(202, {"job_id": job_id, "pid": proc.pid, "running": True})
                 return
 
