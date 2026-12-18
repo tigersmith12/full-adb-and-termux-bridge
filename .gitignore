@@ -1,0 +1,24 @@
+# Credentials and local config
+.env
+.env.*
+!.env.example
+.adb_bridge_token
+*.token
+
+# Runtime artifacts
+__pycache__/
+*.py[cod]
+*.log
+.termux-agent-bridge/
+
+# Device screenshots/build outputs (do not commit personal screen captures)
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.apk
+*.aab
+
+# Local editor/OS metadata
+.DS_Store
+Thumbs.db
