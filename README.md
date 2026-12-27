@@ -2,6 +2,10 @@
 
 A small Python HTTP service that runs inside Termux and lets an explicitly authorized agent work in Termux and control a paired Android device through ADB. It binds to loopback; an outbound HTTPS tunnel can make it reachable without exposing an ADB port.
 
+## License
+
+This project is source-available under MITNC-1.0; it is **not OSI-approved open source**. The license applies only to original project content for which the copyright holder has licensing rights. Third-party software and dependencies retain their own licenses and notices; they are not relicensed here. See [`LICENSE`](LICENSE).
+
 ## Capabilities
 
 - `GET /health` — reports Termux home and authorized ADB device model/Android version.
